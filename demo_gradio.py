@@ -29,9 +29,9 @@ def load_model(checkpoint_path: str) -> VGGTOmega:
     if not os.path.isfile(checkpoint_path):
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
-    model = VGGTOmega(enable_alignment=True).eval()
-    state_dict = torch.load(checkpoint_path, map_location="cpu")
-    model.load_state_dict(state_dict)
+    model = VGGTOmega().eval()
+    state_dict = torch.load(checkpoint_path, map_location="cuda")
+    model.load_state_dict(state_dict, strict=False)
     return model.to("cuda")
 
 

@@ -29,7 +29,7 @@ def load_model(checkpoint_path: str) -> VGGTOmega:
     if not os.path.isfile(checkpoint_path):
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
-    model = VGGTOmega().eval()
+    model = VGGTOmega(enable_alignment=True).eval()
     state_dict = torch.load(checkpoint_path, map_location="cpu")
     model.load_state_dict(state_dict)
     return model.to("cuda")
@@ -214,25 +214,12 @@ def gradio_demo(
     )
     scene.export(file_obj=glbfile)
 
-    image_names = sorted(glob.glob(os.path.join(target_dir, "images", "*")))
-    colmap_zip = save_colmap(
-        predictions,
-        target_dir,
-        image_names,
-        conf_thres=conf_thres,
-        mask_black_bg=mask_black_bg,
-        mask_white_bg=mask_white_bg,
-        mask_sky=mask_sky,
-        max_points=int(max_points_k * 1000),
-    )
-
     del predictions
     gc.collect()
     torch.cuda.empty_cache()
 
     return (
         glbfile,
-        colmap_zip,
         f"Reconstruction complete: {len(all_files)} frames.",
     )
 
@@ -296,8 +283,31 @@ def update_visualization(
         )
         scene.export(file_obj=glbfile)
 
+    return glbfile, "Visualization updated."
+
+
+def generate_colmap_action(
+    target_dir,
+    conf_thres,
+    mask_black_bg,
+    mask_white_bg,
+    mask_sky,
+    max_points_k,
+):
+    if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
+        return "No reconstruction available. Click Reconstruct first."
+
+    predictions_path = os.path.join(target_dir, "predictions.npz")
+    if not os.path.exists(predictions_path):
+        return "No reconstruction available. Click Reconstruct first."
+
+    conf_thres = max(3.0, float(conf_thres))
+
+    with np.load(predictions_path) as loaded:
+        predictions = {key: np.array(loaded[key]) for key in loaded.files}
+
     image_names = sorted(glob.glob(os.path.join(target_dir, "images", "*")))
-    colmap_zip = save_colmap(
+    colmap_dir = save_colmap(
         predictions,
         target_dir,
         image_names,
@@ -308,7 +318,11 @@ def update_visualization(
         max_points=int(max_points_k * 1000),
     )
 
-    return glbfile, colmap_zip, "Visualization updated."
+    return f"COLMAP export is ready and stored in: {colmap_dir}"
+
+
+def update_colmap_log():
+    return "Generating COLMAP export..."
 
 
 def clear_model3d():
@@ -398,6 +412,10 @@ def build_ui(model: VGGTOmega, image_resolution: int):
             <strong>Adjust Visualization (Optional):</strong>
             After reconstruction, adjust the visualization options and click "Update Visual" to refresh the GLB without rerunning inference.
             </li>
+            <li>
+            <strong>Export COLMAP & PLY (Optional):</strong>
+            Click "Generate COLMAP" to manually export the reconstruction to the local COLMAP folder (located in the run output directory). This exports COLMAP camera files directly into the folder and generates a binary PLY file with vertex quality (confidence scores) for filtering in tools like MeshLab.
+            </li>
         </ol>
         <p><strong style="color: #0ea5e9;">Please note:</strong> <span style="color: #0ea5e9; font-weight: bold;">The demo limits Max Points by default to keep the UI responsive; increase Max Points if you need a denser point cloud. Visualizing very dense point clouds may take longer due to third-party rendering, which is independent of VGGT-Ω's processing time.</span></p>
         </div>
@@ -435,17 +453,18 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                         elem_classes=["custom-log"],
                     )
                     reconstruction_output = gr.Model3D(height=780, zoom_speed=0.2, pan_speed=0.2)
-                    colmap_output = gr.File(label="Download COLMAP (zip)", interactive=False)
+                    colmap_status_output = gr.Markdown(value="", visible=True)
 
                 with gr.Row():
                     submit_btn = gr.Button("Reconstruct", scale=1, variant="primary")
                     update_visual_btn = gr.Button("Update Visual", scale=1)
+                    generate_colmap_btn = gr.Button("Generate COLMAP", scale=1)
                     clear_btn = gr.ClearButton(
                         [
                             input_video,
                             input_images,
                             reconstruction_output,
-                            colmap_output,
+                            colmap_status_output,
                             log_output,
                             target_dir_output,
                             image_gallery,
@@ -494,7 +513,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
             max_points_k,
         ):
             target_dir, image_paths = handle_uploads(input_video, input_images, video_sample_fps)
-            glbfile, colmap_zip, log_msg = reconstruct(
+            glbfile, log_msg = reconstruct(
                 target_dir,
                 conf_thres,
                 mask_black_bg,
@@ -503,7 +522,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                 mask_sky,
                 max_points_k,
             )
-            return glbfile, colmap_zip, log_msg, target_dir, image_paths
+            return glbfile, log_msg, target_dir, image_paths
 
         gr.Markdown("Click any row to load an example.")
 
@@ -522,7 +541,6 @@ def build_ui(model: VGGTOmega, image_resolution: int):
             ],
             outputs=[
                 reconstruction_output,
-                colmap_output,
                 log_output,
                 target_dir_output,
                 image_gallery,
@@ -563,7 +581,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                 mask_sky,
                 max_points_k,
             ],
-            outputs=[reconstruction_output, colmap_output, log_output],
+            outputs=[reconstruction_output, log_output],
         )
 
         update_visual_btn.click(fn=update_visual_log, inputs=[], outputs=[log_output]).then(
@@ -577,7 +595,24 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                 mask_sky,
                 max_points_k,
             ],
-            outputs=[reconstruction_output, colmap_output, log_output],
+            outputs=[reconstruction_output, log_output],
+        )
+
+        generate_colmap_btn.click(
+            fn=update_colmap_log,
+            inputs=[],
+            outputs=[colmap_status_output],
+        ).then(
+            fn=generate_colmap_action,
+            inputs=[
+                target_dir_output,
+                conf_thres,
+                mask_black_bg,
+                mask_white_bg,
+                mask_sky,
+                max_points_k,
+            ],
+            outputs=[colmap_status_output],
         )
 
     return demo

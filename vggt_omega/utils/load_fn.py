@@ -44,6 +44,7 @@ def load_and_preprocess_images(image_path_list, mode="balanced", image_resolutio
         else:
             target_h, target_w = _max_size_target_shape(aspect_ratio, image_resolution, patch_size)
 
+        print(f"Resizing image {image_path} from ({width}, {height}) to ({target_w}, {target_h})")
         image = image.resize((target_w, target_h), Image.Resampling.BICUBIC)
         image = to_tensor(image)
 

@@ -121,6 +121,43 @@ def _get_filtered_points(
     return _limit_points(vertices, colors, max_points)
 
 
+def save_ply_with_quality(ply_path: str, vertices: np.ndarray, colors: np.ndarray, qualities: np.ndarray):
+    """Save vertices, colors, and qualities to a binary PLY file."""
+    num_verts = len(vertices)
+    header = (
+        f"ply\n"
+        f"format binary_little_endian 1.0\n"
+        f"element vertex {num_verts}\n"
+        f"property float x\n"
+        f"property float y\n"
+        f"property float z\n"
+        f"property uchar red\n"
+        f"property uchar green\n"
+        f"property uchar blue\n"
+        f"property float quality\n"
+        f"end_header\n"
+    )
+    
+    # Create structured array for fast binary writing
+    dtype = [
+        ('x', 'f4'), ('y', 'f4'), ('z', 'f4'),
+        ('r', 'u1'), ('g', 'u1'), ('b', 'u1'),
+        ('quality', 'f4')
+    ]
+    data = np.empty(num_verts, dtype=dtype)
+    data['x'] = vertices[:, 0]
+    data['y'] = vertices[:, 1]
+    data['z'] = vertices[:, 2]
+    data['r'] = colors[:, 0]
+    data['g'] = colors[:, 1]
+    data['b'] = colors[:, 2]
+    data['quality'] = qualities
+    
+    with open(ply_path, 'wb') as f:
+        f.write(header.encode('ascii'))
+        f.write(data.tobytes())
+
+
 def save_colmap(
     predictions: dict,
     target_dir: str,
@@ -133,10 +170,9 @@ def save_colmap(
 ) -> str:
     """Export VGGT-Omega predictions to COLMAP format using pycolmap."""
     colmap_dir = os.path.join(target_dir, "colmap")
-    sparse_dir = os.path.join(colmap_dir, "sparse", "0")
     if os.path.exists(colmap_dir):
         shutil.rmtree(colmap_dir)
-    os.makedirs(sparse_dir, exist_ok=True)
+    os.makedirs(colmap_dir, exist_ok=True)
 
     extrinsics = predictions["extrinsic"]
     intrinsics = predictions["intrinsic"]
@@ -174,6 +210,7 @@ def save_colmap(
     colors_rgb_filtered = (_images_to_rgb(images)[mask] * 255).astype(np.uint8)
     points_xyf = create_pixel_coordinate_grid(num_frames, height, width)
     points_xyf_filtered = points_xyf[mask]
+    qualities_filtered = conf[mask]
 
     for i in range(len(points_3d_filtered)):
         reconstruction.add_point3D(points_3d_filtered[i], pycolmap.Track(), colors_rgb_filtered[i])
@@ -246,18 +283,13 @@ def save_colmap(
         image.registered = True
         reconstruction.add_image(image)
 
-    # 5. Write and zip
-    reconstruction.write(sparse_dir)
-    
-    zip_path = os.path.join(target_dir, "colmap.zip")
-    with zipfile.ZipFile(zip_path, "w") as zipf:
-        for root, dirs, files in os.walk(colmap_dir):
-            for file in files:
-                full_path = os.path.join(root, file)
-                rel_path = os.path.relpath(full_path, colmap_dir)
-                zipf.write(full_path, rel_path)
+    # 5. Write reconstruction and PLY file
+    reconstruction.write(colmap_dir)
 
-    return zip_path
+    ply_path = os.path.join(colmap_dir, "points_with_quality.ply")
+    save_ply_with_quality(ply_path, points_3d_filtered, colors_rgb_filtered, qualities_filtered)
+
+    return colmap_dir
 
 
 def _images_to_rgb(images: np.ndarray) -> np.ndarray:

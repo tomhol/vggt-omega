@@ -36,7 +36,8 @@ class VGGTOmega(nn.Module):
         if len(images.shape) == 4:
             images = images.unsqueeze(0)
 
-        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        # amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        amp_dtype = torch.float16   
         with torch.autocast(device_type="cuda", dtype=amp_dtype):
             aggregated_tokens_list, patch_token_start = self.aggregator(images)
 

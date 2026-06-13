@@ -5,12 +5,17 @@
 # LICENSE file in the root directory of this source tree.
 
 import os
+import shutil
+import zipfile
+import copy
 
 import cv2
 import numpy as np
+import pycolmap
 import requests
 import trimesh
 from matplotlib import colormaps
+from PIL import Image
 from scipy.spatial.transform import Rotation
 
 
@@ -30,6 +35,59 @@ def predictions_to_glb(
     if not isinstance(predictions, dict):
         raise ValueError("predictions must be a dictionary")
 
+    vertices, colors = _get_filtered_points(
+        predictions,
+        conf_thres=conf_thres,
+        mask_black_bg=mask_black_bg,
+        mask_white_bg=mask_white_bg,
+        mask_sky=mask_sky,
+        target_dir=target_dir,
+        max_points=max_points,
+        filter_depth_edges=filter_depth_edges,
+        depth_edge_rtol=depth_edge_rtol,
+    )
+
+    if vertices.size == 0:
+        vertices = np.array([[0.0, 0.0, 0.0]], dtype=np.float32)
+        colors = np.array([[255, 255, 255]], dtype=np.uint8)
+        scene_scale = 1.0
+    else:
+        lower = np.percentile(vertices, 5, axis=0)
+        upper = np.percentile(vertices, 95, axis=0)
+        scene_scale = float(np.linalg.norm(upper - lower))
+        if scene_scale <= 0:
+            scene_scale = 1.0
+
+    scene = trimesh.Scene()
+    scene.add_geometry(trimesh.PointCloud(vertices=vertices, colors=colors))
+
+    camera_matrices = predictions["extrinsic"]
+    extrinsics = np.zeros((len(camera_matrices), 4, 4), dtype=np.float64)
+    extrinsics[:, :3, :4] = camera_matrices
+    extrinsics[:, 3, 3] = 1.0
+
+    if show_cam:
+        colormap = colormaps.get_cmap("gist_rainbow")
+        for i, world_to_camera in enumerate(extrinsics):
+            camera_to_world = np.linalg.inv(world_to_camera)
+            rgba = colormap(i / max(len(extrinsics), 1))
+            color = tuple(int(255 * x) for x in rgba[:3])
+            integrate_camera_into_scene(scene, camera_to_world, color, scene_scale)
+
+    return apply_scene_alignment(scene, extrinsics)
+
+
+def _get_filtered_points(
+    predictions: dict,
+    conf_thres: float = 20.0,
+    mask_black_bg: bool = False,
+    mask_white_bg: bool = False,
+    mask_sky: bool = False,
+    target_dir: str | None = None,
+    max_points: int = 300000,
+    filter_depth_edges: bool = True,
+    depth_edge_rtol: float = 0.03,
+) -> tuple[np.ndarray, np.ndarray]:
     conf_thres = max(2.0, float(conf_thres))
 
     points = predictions["world_points_from_depth"]
@@ -38,7 +96,6 @@ def predictions_to_glb(
         conf = conf.copy()
         conf[depth_edge(predictions["depth"][..., 0], rtol=depth_edge_rtol)] = 0.0
     images = predictions["images"]
-    camera_matrices = predictions["extrinsic"]
 
     if mask_sky and target_dir is not None:
         conf = apply_sky_mask(conf, target_dir)
@@ -61,35 +118,146 @@ def predictions_to_glb(
 
     vertices = vertices[mask]
     colors = colors[mask]
-    vertices, colors = _limit_points(vertices, colors, max_points)
+    return _limit_points(vertices, colors, max_points)
 
-    if vertices.size == 0:
-        vertices = np.array([[0.0, 0.0, 0.0]], dtype=np.float32)
-        colors = np.array([[255, 255, 255]], dtype=np.uint8)
-        scene_scale = 1.0
-    else:
-        lower = np.percentile(vertices, 5, axis=0)
-        upper = np.percentile(vertices, 95, axis=0)
-        scene_scale = float(np.linalg.norm(upper - lower))
-        if scene_scale <= 0:
-            scene_scale = 1.0
 
-    scene = trimesh.Scene()
-    scene.add_geometry(trimesh.PointCloud(vertices=vertices, colors=colors))
+def save_colmap(
+    predictions: dict,
+    target_dir: str,
+    image_names: list[str],
+    conf_thres: float = 20.0,
+    mask_black_bg: bool = False,
+    mask_white_bg: bool = False,
+    mask_sky: bool = False,
+    max_points: int = 1000000,
+) -> str:
+    """Export VGGT-Omega predictions to COLMAP format using pycolmap."""
+    colmap_dir = os.path.join(target_dir, "colmap")
+    sparse_dir = os.path.join(colmap_dir, "sparse", "0")
+    if os.path.exists(colmap_dir):
+        shutil.rmtree(colmap_dir)
+    os.makedirs(sparse_dir, exist_ok=True)
 
-    extrinsics = np.zeros((len(camera_matrices), 4, 4), dtype=np.float64)
-    extrinsics[:, :3, :4] = camera_matrices
-    extrinsics[:, 3, 3] = 1.0
+    extrinsics = predictions["extrinsic"]
+    intrinsics = predictions["intrinsic"]
+    images = predictions["images"]
+    points_3d = predictions["world_points_from_depth"]
+    depth_conf = predictions["depth_conf"]
+    num_frames, height, width, _ = points_3d.shape
 
-    if show_cam:
-        colormap = colormaps.get_cmap("gist_rainbow")
-        for i, world_to_camera in enumerate(extrinsics):
-            camera_to_world = np.linalg.inv(world_to_camera)
-            rgba = colormap(i / max(len(extrinsics), 1))
-            color = tuple(int(255 * x) for x in rgba[:3])
-            integrate_camera_into_scene(scene, camera_to_world, color, scene_scale)
+    # 1. Apply filtering to get a mask for points
+    conf = depth_conf.copy()
+    if "depth" in predictions:
+        conf[depth_edge(predictions["depth"][..., 0])] = 0.0
+    if mask_sky:
+        conf = apply_sky_mask(conf, target_dir)
 
-    return apply_scene_alignment(scene, extrinsics)
+    mask = np.isfinite(points_3d).all(axis=-1) & np.isfinite(conf)
+    if conf_thres > 0 and np.any(mask):
+        conf_threshold = np.percentile(conf[mask], conf_thres)
+        mask &= conf >= conf_threshold
+    mask &= conf > 1e-5
+
+    if mask_black_bg or mask_white_bg:
+        colors_rgb = _images_to_rgb(images)
+        if mask_black_bg:
+            mask &= colors_rgb.sum(axis=-1) >= (16 / 255.0)
+        if mask_white_bg:
+            mask &= ~((colors_rgb[..., 0] > 0.94) & (colors_rgb[..., 1] > 0.94) & (colors_rgb[..., 2] > 0.94))
+
+    mask = randomly_limit_trues(mask, max_points)
+
+    # 2. Build pycolmap reconstruction
+    reconstruction = pycolmap.Reconstruction()
+
+    points_3d_filtered = points_3d[mask]
+    colors_rgb_filtered = (_images_to_rgb(images)[mask] * 255).astype(np.uint8)
+    points_xyf = create_pixel_coordinate_grid(num_frames, height, width)
+    points_xyf_filtered = points_xyf[mask]
+
+    for i in range(len(points_3d_filtered)):
+        reconstruction.add_point3D(points_3d_filtered[i], pycolmap.Track(), colors_rgb_filtered[i])
+
+    # 3. Add cameras and images
+    # We'll rescale cameras to original image sizes if possible
+    target_size = width # Usually 518
+    original_coords = []
+    base_image_names = [os.path.basename(n) for n in image_names]
+
+    for img_path in image_names:
+        with Image.open(img_path) as img:
+            W0, H0 = img.size
+            # The model uses load_and_preprocess_images which does:
+            # new_width = target_size
+            # new_height = round(H0 * (new_width / W0) / 14) * 14
+            # then it might crop or pad. 
+            # In VGGT-Omega, it usually pads to square or just resizes.
+            # Let's assume the intrinsics are already correct for the processed resolution (height, width)
+            # and we just need to rescale to (H0, W0).
+            
+            # Simple rescaling:
+            s_x = W0 / width
+            s_y = H0 / height
+            original_coords.append([0, 0, W0, H0, s_x, s_y])
+
+    for fidx in range(num_frames):
+        # Camera
+        pycolmap_intri = _build_pycolmap_intri(fidx, intrinsics, "PINHOLE")
+        W0, H0 = int(original_coords[fidx][2]), int(original_coords[fidx][3])
+        s_x, s_y = original_coords[fidx][4], original_coords[fidx][5]
+        
+        # Rescale intrinsic parameters
+        pycolmap_intri[0] *= s_x # fx
+        pycolmap_intri[1] *= s_y # fy
+        pycolmap_intri[2] *= s_x # cx
+        pycolmap_intri[3] *= s_y # cy
+
+        camera = pycolmap.Camera(
+            model="PINHOLE", width=W0, height=H0, params=pycolmap_intri, camera_id=fidx + 1
+        )
+        reconstruction.add_camera(camera)
+
+        # Image
+        # E is W2C: [R | t]
+        E = extrinsics[fidx]
+        cam_from_world = pycolmap.Rigid3d(pycolmap.Rotation3d(E[:3, :3]), E[:3, 3])
+        image = pycolmap.Image(
+            id=fidx + 1, name=base_image_names[fidx], camera_id=camera.camera_id, cam_from_world=cam_from_world
+        )
+
+        # 4. Add point correspondences (tracks)
+        points2D_list = []
+        point2D_idx = 0
+        
+        # Find points belonging to this frame
+        frame_mask = points_xyf_filtered[:, 2].astype(np.int32) == fidx
+        frame_point_indices = np.nonzero(frame_mask)[0]
+        
+        for p_idx in frame_point_indices:
+            point3D_id = p_idx + 1
+            xy = points_xyf_filtered[p_idx, :2] * [s_x, s_y]
+            
+            points2D_list.append(pycolmap.Point2D(xy, point3D_id))
+            track = reconstruction.points3D[point3D_id].track
+            track.add_element(fidx + 1, point2D_idx)
+            point2D_idx += 1
+        
+        image.points2D = pycolmap.ListPoint2D(points2D_list)
+        image.registered = True
+        reconstruction.add_image(image)
+
+    # 5. Write and zip
+    reconstruction.write(sparse_dir)
+    
+    zip_path = os.path.join(target_dir, "colmap.zip")
+    with zipfile.ZipFile(zip_path, "w") as zipf:
+        for root, dirs, files in os.walk(colmap_dir):
+            for file in files:
+                full_path = os.path.join(root, file)
+                rel_path = os.path.relpath(full_path, colmap_dir)
+                zipf.write(full_path, rel_path)
+
+    return zip_path
 
 
 def _images_to_rgb(images: np.ndarray) -> np.ndarray:
@@ -155,7 +323,12 @@ def integrate_camera_into_scene(scene: trimesh.Scene, transform: np.ndarray, fac
 
 def apply_scene_alignment(scene: trimesh.Scene, extrinsics: np.ndarray) -> trimesh.Scene:
     opengl_conversion_matrix = get_opengl_conversion_matrix()
-    scene.apply_transform(np.linalg.inv(extrinsics[0]) @ opengl_conversion_matrix)
+    
+    # Rotation matrix for alignment (180 degrees around the y-axis)
+    align_rotation = np.eye(4)
+    align_rotation[:3, :3] = Rotation.from_euler("y", 180, degrees=True).as_matrix()
+    
+    scene.apply_transform(np.linalg.inv(extrinsics[0]) @ opengl_conversion_matrix @ align_rotation)
     return scene
 
 
@@ -275,3 +448,44 @@ def download_file_from_url(url: str, filename: str) -> None:
         for chunk in response.iter_content(chunk_size=8192):
             f.write(chunk)
     os.replace(tmp_filename, filename)
+
+
+def randomly_limit_trues(mask: np.ndarray, max_trues: int) -> np.ndarray:
+    """
+    If mask has more than max_trues True values,
+    randomly keep only max_trues of them and set the rest to False.
+    """
+    true_indices = np.flatnonzero(mask)
+    if true_indices.size <= max_trues:
+        return mask
+    sampled_indices = np.random.choice(true_indices, size=max_trues, replace=False)
+    limited_flat_mask = np.zeros(mask.size, dtype=bool)
+    limited_flat_mask[sampled_indices] = True
+    return limited_flat_mask.reshape(mask.shape)
+
+
+def create_pixel_coordinate_grid(num_frames: int, height: int, width: int) -> np.ndarray:
+    """Creates a grid of pixel coordinates and frame indices."""
+    y_grid, x_grid = np.indices((height, width), dtype=np.float32)
+    x_grid = x_grid[np.newaxis, :, :]
+    y_grid = y_grid[np.newaxis, :, :]
+
+    x_coords = np.broadcast_to(x_grid, (num_frames, height, width))
+    y_coords = np.broadcast_to(y_grid, (num_frames, height, width))
+
+    f_idx = np.arange(num_frames, dtype=np.float32)[:, np.newaxis, np.newaxis]
+    f_coords = np.broadcast_to(f_idx, (num_frames, height, width))
+
+    return np.stack((x_coords, y_coords, f_coords), axis=-1)
+
+
+def _build_pycolmap_intri(fidx: int, intrinsics: np.ndarray, camera_type: str) -> np.ndarray:
+    """Helper to get camera parameters for pycolmap."""
+    if camera_type == "PINHOLE":
+        return np.array(
+            [intrinsics[fidx][0, 0], intrinsics[fidx][1, 1], intrinsics[fidx][0, 2], intrinsics[fidx][1, 2]]
+        )
+    elif camera_type == "SIMPLE_PINHOLE":
+        focal = (intrinsics[fidx][0, 0] + intrinsics[fidx][1, 1]) / 2
+        return np.array([focal, intrinsics[fidx][0, 2], intrinsics[fidx][1, 2]])
+    return np.array([])

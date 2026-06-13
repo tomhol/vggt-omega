@@ -10,13 +10,14 @@ import glob
 import os
 import shutil
 from datetime import datetime
+from xml.parsers.expat import model
 
 import cv2
 import gradio as gr
 import numpy as np
 import torch
 
-from visual_util import predictions_to_glb
+from visual_util import predictions_to_glb, save_colmap
 from vggt_omega.models import VGGTOmega
 from vggt_omega.utils.load_fn import load_and_preprocess_images
 from vggt_omega.utils.pose_enc import encoding_to_camera
@@ -45,7 +46,8 @@ def run_model(target_dir: str, model: VGGTOmega, image_resolution: int) -> dict:
     print(f"Preprocessed images shape: {tuple(images.shape)}")
 
     with torch.inference_mode():
-        predictions = model(images)
+        with torch.amp.autocast(device_type="cuda", dtype=torch.float16):
+            predictions = model(images)
 
     extrinsic, intrinsic = encoding_to_camera(
         predictions["pose_enc"],
@@ -212,12 +214,25 @@ def gradio_demo(
     )
     scene.export(file_obj=glbfile)
 
+    image_names = sorted(glob.glob(os.path.join(target_dir, "images", "*")))
+    colmap_zip = save_colmap(
+        predictions,
+        target_dir,
+        image_names,
+        conf_thres=conf_thres,
+        mask_black_bg=mask_black_bg,
+        mask_white_bg=mask_white_bg,
+        mask_sky=mask_sky,
+        max_points=int(max_points_k * 1000),
+    )
+
     del predictions
     gc.collect()
     torch.cuda.empty_cache()
 
     return (
         glbfile,
+        colmap_zip,
         f"Reconstruction complete: {len(all_files)} frames.",
     )
 
@@ -248,11 +263,11 @@ def update_visualization(
     max_points_k,
 ):
     if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
-        return None, "No reconstruction available. Click Reconstruct first."
+        return None, None, "No reconstruction available. Click Reconstruct first."
 
     predictions_path = os.path.join(target_dir, "predictions.npz")
     if not os.path.exists(predictions_path):
-        return None, "No reconstruction available. Click Reconstruct first."
+        return None, None, "No reconstruction available. Click Reconstruct first."
 
     conf_thres = max(3.0, float(conf_thres))
 
@@ -265,9 +280,10 @@ def update_visualization(
         mask_sky,
         max_points_k,
     )
+    with np.load(predictions_path) as loaded:
+        predictions = {key: np.array(loaded[key]) for key in loaded.files}
+
     if not os.path.exists(glbfile):
-        with np.load(predictions_path) as loaded:
-            predictions = {key: np.array(loaded[key]) for key in loaded.files}
         scene = predictions_to_glb(
             predictions,
             conf_thres=conf_thres,
@@ -280,7 +296,19 @@ def update_visualization(
         )
         scene.export(file_obj=glbfile)
 
-    return glbfile, "Visualization updated."
+    image_names = sorted(glob.glob(os.path.join(target_dir, "images", "*")))
+    colmap_zip = save_colmap(
+        predictions,
+        target_dir,
+        image_names,
+        conf_thres=conf_thres,
+        mask_black_bg=mask_black_bg,
+        mask_white_bg=mask_white_bg,
+        mask_sky=mask_sky,
+        max_points=int(max_points_k * 1000),
+    )
+
+    return glbfile, colmap_zip, "Visualization updated."
 
 
 def clear_model3d():
@@ -407,12 +435,21 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                         elem_classes=["custom-log"],
                     )
                     reconstruction_output = gr.Model3D(height=780, zoom_speed=0.2, pan_speed=0.2)
+                    colmap_output = gr.File(label="Download COLMAP (zip)", interactive=False)
 
                 with gr.Row():
                     submit_btn = gr.Button("Reconstruct", scale=1, variant="primary")
                     update_visual_btn = gr.Button("Update Visual", scale=1)
                     clear_btn = gr.ClearButton(
-                        [input_video, input_images, reconstruction_output, log_output, target_dir_output, image_gallery],
+                        [
+                            input_video,
+                            input_images,
+                            reconstruction_output,
+                            colmap_output,
+                            log_output,
+                            target_dir_output,
+                            image_gallery,
+                        ],
                         scale=1,
                     )
 
@@ -457,7 +494,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
             max_points_k,
         ):
             target_dir, image_paths = handle_uploads(input_video, input_images, video_sample_fps)
-            glbfile, log_msg = reconstruct(
+            glbfile, colmap_zip, log_msg = reconstruct(
                 target_dir,
                 conf_thres,
                 mask_black_bg,
@@ -466,7 +503,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                 mask_sky,
                 max_points_k,
             )
-            return glbfile, log_msg, target_dir, image_paths
+            return glbfile, colmap_zip, log_msg, target_dir, image_paths
 
         gr.Markdown("Click any row to load an example.")
 
@@ -485,6 +522,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
             ],
             outputs=[
                 reconstruction_output,
+                colmap_output,
                 log_output,
                 target_dir_output,
                 image_gallery,
@@ -525,7 +563,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                 mask_sky,
                 max_points_k,
             ],
-            outputs=[reconstruction_output, log_output],
+            outputs=[reconstruction_output, colmap_output, log_output],
         )
 
         update_visual_btn.click(fn=update_visual_log, inputs=[], outputs=[log_output]).then(
@@ -539,7 +577,7 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                 mask_sky,
                 max_points_k,
             ],
-            outputs=[reconstruction_output, log_output],
+            outputs=[reconstruction_output, colmap_output, log_output],
         )
 
     return demo

@@ -8,6 +8,7 @@ import os
 import shutil
 import zipfile
 import copy
+import time
 
 import cv2
 import numpy as np
@@ -407,6 +408,9 @@ def compute_camera_faces(cone_shape: trimesh.Trimesh) -> np.ndarray:
 
 
 def apply_sky_mask(conf: np.ndarray, target_dir: str) -> np.ndarray:
+    print("\n--- Starting Sky Masking (ONNX Segment Sky) ---")
+    t_start_sky_mask = time.time()
+
     image_dir = os.path.join(target_dir, "images")
     image_names = sorted(os.listdir(image_dir))
     height, width = conf.shape[-2:]
@@ -426,13 +430,25 @@ def apply_sky_mask(conf: np.ndarray, target_dir: str) -> np.ndarray:
                 )
             if skyseg_session is None:
                 import onnxruntime
-
-                skyseg_session = onnxruntime.InferenceSession("skyseg.onnx")
+                t0 = time.time()
+                skyseg_session = onnxruntime.InferenceSession("skyseg.onnx", providers=['CUDAExecutionProvider'])
+                t1 = time.time()
+                providers = skyseg_session.get_providers()
+                device_type = "GPU" if any("GPU" in p or "CUDA" in p or "ROCM" in p or "DirectML" in p for p in providers) else "CPU"
+                print(f"[Stage: Sky Mask] Initialized ONNX InferenceSession in {t1 - t0:.4f} seconds (Running on: {device_type}, Providers: {providers})")
+            
+            print(f"[Stage: Sky Mask] Segmenting sky for {image_name}...")
+            t_seg_start = time.time()
             sky_mask = segment_sky(image_path, skyseg_session, mask_path)
+            t_seg_end = time.time()
+            print(f"[Stage: Sky Mask] Segmented sky for {image_name} in {t_seg_end - t_seg_start:.4f} seconds.")
 
         if sky_mask.shape != (height, width):
             sky_mask = cv2.resize(sky_mask, (width, height))
         masks.append(sky_mask)
+
+    t_end_sky_mask = time.time()
+    print(f"--- Sky Masking completed in {t_end_sky_mask - t_start_sky_mask:.4f} seconds ---\n")
 
     return conf * (np.array(masks) > 0.1).astype(np.float32)
 

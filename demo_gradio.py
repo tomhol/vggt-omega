@@ -9,6 +9,7 @@ import gc
 import glob
 import os
 import shutil
+import time
 from datetime import datetime
 from xml.parsers.expat import model
 
@@ -42,13 +43,23 @@ def run_model(target_dir: str, model: VGGTOmega, image_resolution: int) -> dict:
     if len(image_names) == 0:
         raise gr.Error("No images found. Please upload images or a video first.")
 
+    print("[Stage: Preprocess] Starting image loading and preprocessing...")
+    t_start_preprocess = time.time()
     images = load_and_preprocess_images(image_names, image_resolution=image_resolution).to("cuda")
+    t_end_preprocess = time.time()
+    print(f"[Stage: Preprocess] Completed in {t_end_preprocess - t_start_preprocess:.4f} seconds.")
     print(f"Preprocessed images shape: {tuple(images.shape)}")
 
+    print("[Stage: Inference] Starting model inference...")
+    t_start_inference = time.time()
     with torch.inference_mode():
         with torch.amp.autocast(device_type="cuda", dtype=torch.float16):
             predictions = model(images)
+    t_end_inference = time.time()
+    print(f"[Stage: Inference] Completed in {t_end_inference - t_start_inference:.4f} seconds.")
 
+    print("[Stage: Postprocess] Starting prediction postprocessing...")
+    t_start_postprocess = time.time()
     extrinsic, intrinsic = encoding_to_camera(
         predictions["pose_enc"],
         predictions["images"].shape[-2:],
@@ -71,6 +82,8 @@ def run_model(target_dir: str, model: VGGTOmega, image_resolution: int) -> dict:
     )
 
     torch.cuda.empty_cache()
+    t_end_postprocess = time.time()
+    print(f"[Stage: Postprocess] Completed in {t_end_postprocess - t_start_postprocess:.4f} seconds.")
     return predictions_np
 
 
@@ -178,6 +191,9 @@ def gradio_demo(
     mask_sky=False,
     max_points_k=1000,
 ):
+    print("\n--- Starting Reconstruction (A-to-Z) ---")
+    t_start_reconstruction = time.time()
+
     if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
         raise gr.Error("Please upload images or a video first.")
 
@@ -190,8 +206,13 @@ def gradio_demo(
     all_files = sorted(os.listdir(target_dir_images))
 
     predictions = run_model(target_dir, model, image_resolution)
+
+    print("[Stage: Saving predictions] Saving to NPZ...")
+    t_start_save_npz = time.time()
     prediction_save_path = os.path.join(target_dir, "predictions.npz")
     np.savez(prediction_save_path, **predictions)
+    t_end_save_npz = time.time()
+    print(f"[Stage: Saving predictions] Saved in {t_end_save_npz - t_start_save_npz:.4f} seconds.")
 
     glbfile = glb_path(
         target_dir,
@@ -202,6 +223,8 @@ def gradio_demo(
         mask_sky,
         max_points_k,
     )
+    print("[Stage: GLB Export] Creating GLB model from predictions...")
+    t_start_glb_export = time.time()
     scene = predictions_to_glb(
         predictions,
         conf_thres=conf_thres,
@@ -213,10 +236,15 @@ def gradio_demo(
         max_points=int(max_points_k * 1000),
     )
     scene.export(file_obj=glbfile)
+    t_end_glb_export = time.time()
+    print(f"[Stage: GLB Export] Exported in {t_end_glb_export - t_start_glb_export:.4f} seconds.")
 
     del predictions
     gc.collect()
     torch.cuda.empty_cache()
+
+    t_end_reconstruction = time.time()
+    print(f"--- Reconstruction (A-to-Z) completed in {t_end_reconstruction - t_start_reconstruction:.4f} seconds ---\n")
 
     return (
         glbfile,
@@ -249,6 +277,9 @@ def update_visualization(
     mask_sky,
     max_points_k,
 ):
+    print("\n--- Starting Re-process (Visualization Update) ---")
+    t_start_reprocess = time.time()
+
     if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
         return None, None, "No reconstruction available. Click Reconstruct first."
 
@@ -267,10 +298,17 @@ def update_visualization(
         mask_sky,
         max_points_k,
     )
+
+    print("[Stage: Re-process Loading] Loading predictions from NPZ...")
+    t_start_load = time.time()
     with np.load(predictions_path) as loaded:
         predictions = {key: np.array(loaded[key]) for key in loaded.files}
+    t_end_load = time.time()
+    print(f"[Stage: Re-process Loading] Loaded in {t_end_load - t_start_load:.4f} seconds.")
 
     if not os.path.exists(glbfile):
+        print("[Stage: Re-process GLB Export] Creating GLB model from predictions...")
+        t_start_glb_export = time.time()
         scene = predictions_to_glb(
             predictions,
             conf_thres=conf_thres,
@@ -282,6 +320,13 @@ def update_visualization(
             max_points=int(max_points_k * 1000),
         )
         scene.export(file_obj=glbfile)
+        t_end_glb_export = time.time()
+        print(f"[Stage: Re-process GLB Export] Exported in {t_end_glb_export - t_start_glb_export:.4f} seconds.")
+    else:
+        print("[Stage: Re-process GLB Export] GLB file already exists for these parameters.")
+
+    t_end_reprocess = time.time()
+    print(f"--- Re-process completed in {t_end_reprocess - t_start_reprocess:.4f} seconds ---\n")
 
     return glbfile, "Visualization updated."
 
@@ -294,6 +339,9 @@ def generate_colmap_action(
     mask_sky,
     max_points_k,
 ):
+    print("\n--- Starting COLMAP Export ---")
+    t_start_colmap = time.time()
+
     if not target_dir or target_dir == "None" or not os.path.isdir(target_dir):
         return "No reconstruction available. Click Reconstruct first."
 
@@ -303,10 +351,17 @@ def generate_colmap_action(
 
     conf_thres = max(3.0, float(conf_thres))
 
+    print("[Stage: COLMAP Export Loading] Loading predictions from NPZ...")
+    t_start_load = time.time()
     with np.load(predictions_path) as loaded:
         predictions = {key: np.array(loaded[key]) for key in loaded.files}
+    t_end_load = time.time()
+    print(f"[Stage: COLMAP Export Loading] Loaded in {t_end_load - t_start_load:.4f} seconds.")
 
     image_names = sorted(glob.glob(os.path.join(target_dir, "images", "*")))
+
+    print("[Stage: COLMAP Save] Saving COLMAP files...")
+    t_start_save = time.time()
     colmap_dir = save_colmap(
         predictions,
         target_dir,
@@ -317,6 +372,11 @@ def generate_colmap_action(
         mask_sky=mask_sky,
         max_points=int(max_points_k * 1000),
     )
+    t_end_save = time.time()
+    print(f"[Stage: COLMAP Save] Saved in {t_end_save - t_start_save:.4f} seconds.")
+
+    t_end_colmap = time.time()
+    print(f"--- COLMAP Export completed in {t_end_colmap - t_start_colmap:.4f} seconds ---\n")
 
     return f"COLMAP export is ready and stored in: {colmap_dir}"
 

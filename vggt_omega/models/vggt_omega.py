@@ -23,6 +23,7 @@ class VGGTOmega(nn.Module):
         enable_camera: bool = True,
         enable_depth: bool = True,
         enable_alignment: bool = False,
+        device: str = "cuda",
     ) -> None:
         super().__init__()
 
@@ -31,6 +32,7 @@ class VGGTOmega(nn.Module):
         self.camera_head = CameraHead(dim_in=2 * embed_dim) if enable_camera else None
         self.dense_head = DenseHead(dim_in=2 * embed_dim, patch_size=patch_size) if enable_depth else None
         self.text_alignment_head = TextAlignmentHead(dim_in=2 * embed_dim) if enable_alignment else None
+        self.device = device
 
     def forward(self, images: torch.Tensor) -> dict[str, torch.Tensor]:
         if len(images.shape) == 4:
@@ -38,7 +40,10 @@ class VGGTOmega(nn.Module):
 
         # amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
         amp_dtype = torch.float16   
-        with torch.autocast(device_type="cuda", dtype=amp_dtype):
+        if self.device == "cuda":
+            with torch.autocast(device_type=self.device, dtype=amp_dtype):
+                aggregated_tokens_list, patch_token_start = self.aggregator(images)
+        else:
             aggregated_tokens_list, patch_token_start = self.aggregator(images)
 
         final_tokens = aggregated_tokens_list[-1]
@@ -48,7 +53,32 @@ class VGGTOmega(nn.Module):
         predictions = {
             "camera_and_register_tokens": final_tokens[:, :, :patch_token_start].contiguous(),
         }
-        with torch.autocast(device_type="cuda", enabled=False):
+
+        if self.device == "cuda":
+            with torch.autocast(device_type=self.device, enabled=False):
+                if self.camera_head is not None:
+                    predictions["pose_enc"] = self.camera_head(
+                        aggregated_tokens_list,
+                        patch_token_start=patch_token_start,
+                    )
+
+                if self.dense_head is not None:
+                    depth, depth_conf = self.dense_head(
+                        aggregated_tokens_list,
+                        images=images,
+                        patch_token_start=patch_token_start,
+                    )
+                    predictions["depth"] = depth
+                    predictions["depth_conf"] = depth_conf
+
+                if self.text_alignment_head is not None:
+                    predictions.update(
+                        self.text_alignment_head(
+                            aggregated_tokens_list,
+                            patch_token_start=patch_token_start,
+                        )
+                    )
+        else:
             if self.camera_head is not None:
                 predictions["pose_enc"] = self.camera_head(
                     aggregated_tokens_list,

@@ -431,7 +431,7 @@ def apply_sky_mask(conf: np.ndarray, target_dir: str) -> np.ndarray:
             if skyseg_session is None:
                 import onnxruntime
                 t0 = time.time()
-                skyseg_session = onnxruntime.InferenceSession("skyseg.onnx", providers=['CUDAExecutionProvider'])
+                skyseg_session = onnxruntime.InferenceSession("skyseg.onnx", providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])
                 t1 = time.time()
                 providers = skyseg_session.get_providers()
                 device_type = "GPU" if any("GPU" in p or "CUDA" in p or "ROCM" in p or "DirectML" in p for p in providers) else "CPU"

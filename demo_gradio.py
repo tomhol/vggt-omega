@@ -23,17 +23,16 @@ from vggt_omega.models import VGGTOmega
 from vggt_omega.utils.load_fn import load_and_preprocess_images
 from vggt_omega.utils.pose_enc import encoding_to_camera
 
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 def load_model(checkpoint_path: str) -> VGGTOmega:
-    if not torch.cuda.is_available():
-        raise gr.Error("CUDA is required to run VGGT-Omega.")
     if not os.path.isfile(checkpoint_path):
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
-    model = VGGTOmega().eval()
-    state_dict = torch.load(checkpoint_path, map_location="cuda")
+    model = VGGTOmega(device=DEVICE).eval()
+    state_dict = torch.load(checkpoint_path, map_location=DEVICE)
     model.load_state_dict(state_dict, strict=False)
-    return model.to("cuda")
+    return model.to(DEVICE)
 
 
 def run_model(target_dir: str, model: VGGTOmega, image_resolution: int) -> dict:
@@ -45,7 +44,7 @@ def run_model(target_dir: str, model: VGGTOmega, image_resolution: int) -> dict:
 
     print("[Stage: Preprocess] Starting image loading and preprocessing...")
     t_start_preprocess = time.time()
-    images = load_and_preprocess_images(image_names, image_resolution=image_resolution).to("cuda")
+    images = load_and_preprocess_images(image_names, image_resolution=image_resolution).to(DEVICE)
     t_end_preprocess = time.time()
     print(f"[Stage: Preprocess] Completed in {t_end_preprocess - t_start_preprocess:.4f} seconds.")
     print(f"Preprocessed images shape: {tuple(images.shape)}")
@@ -53,7 +52,10 @@ def run_model(target_dir: str, model: VGGTOmega, image_resolution: int) -> dict:
     print("[Stage: Inference] Starting model inference...")
     t_start_inference = time.time()
     with torch.inference_mode():
-        with torch.amp.autocast(device_type="cuda", dtype=torch.float16):
+        if DEVICE == "cuda":
+            with torch.amp.autocast(device_type=DEVICE, dtype=torch.float16):
+                predictions = model(images)
+        else:
             predictions = model(images)
     t_end_inference = time.time()
     print(f"[Stage: Inference] Completed in {t_end_inference - t_start_inference:.4f} seconds.")
@@ -81,7 +83,8 @@ def run_model(target_dir: str, model: VGGTOmega, image_resolution: int) -> dict:
         predictions_np["intrinsic"],
     )
 
-    torch.cuda.empty_cache()
+    if DEVICE == "cuda":
+        torch.cuda.empty_cache()
     t_end_postprocess = time.time()
     print(f"[Stage: Postprocess] Completed in {t_end_postprocess - t_start_postprocess:.4f} seconds.")
     return predictions_np
@@ -133,7 +136,8 @@ def file_path(file_data) -> str:
 
 def handle_uploads(input_video, input_images, video_sample_fps=1.0):
     gc.collect()
-    torch.cuda.empty_cache()
+    if DEVICE == "cuda":
+        torch.cuda.empty_cache()
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     target_dir = os.path.join("demo_outputs", f"input_images_{timestamp}")
@@ -200,7 +204,8 @@ def gradio_demo(
     conf_thres = max(3.0, float(conf_thres))
 
     gc.collect()
-    torch.cuda.empty_cache()
+    if DEVICE == "cuda":
+        torch.cuda.empty_cache()
 
     target_dir_images = os.path.join(target_dir, "images")
     all_files = sorted(os.listdir(target_dir_images))
@@ -241,7 +246,8 @@ def gradio_demo(
 
     del predictions
     gc.collect()
-    torch.cuda.empty_cache()
+    if DEVICE == "cuda":
+        torch.cuda.empty_cache()
 
     t_end_reconstruction = time.time()
     print(f"--- Reconstruction (A-to-Z) completed in {t_end_reconstruction - t_start_reconstruction:.4f} seconds ---\n")

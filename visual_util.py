@@ -354,11 +354,36 @@ def save_colmap(
         image.registered = True
         reconstruction.add_image(image)
 
-    # 5. Write reconstruction and PLY file
+    # 5. Compute and apply the same scene alignment used by the GLB exporter
+    #    so that COLMAP/PLY and GLB share the same coordinate frame in MeshLab.
+    T_align = get_scene_alignment_transform(extrinsics)
+    T_align_inv = np.linalg.inv(T_align)
+
+    # Transform 3D points: apply T_align to each point
+    pts_h = np.concatenate([points_3d_filtered, np.ones((len(points_3d_filtered), 1))], axis=1)
+    points_3d_aligned = (T_align @ pts_h.T).T[:, :3]
+
+    # Update point3D positions in the reconstruction
+    for idx, pt3d_id in enumerate(reconstruction.point3D_ids()):
+        reconstruction.points3D[pt3d_id].xyz = points_3d_aligned[idx]
+
+    # Transform extrinsics: new_E = old_E @ T_align_inv (world-to-camera in new world frame)
+    for fidx in range(num_frames):
+        img_id = fidx + 1
+        old_img = reconstruction.images[img_id]
+        E4 = np.eye(4)
+        E4[:3, :3] = old_img.cam_from_world.rotation.matrix()
+        E4[:3, 3] = old_img.cam_from_world.translation
+        E4_new = E4 @ T_align_inv
+        new_cam_from_world = pycolmap.Rigid3d(pycolmap.Rotation3d(E4_new[:3, :3]), E4_new[:3, 3])
+        old_img.cam_from_world = new_cam_from_world
+        reconstruction.images[img_id] = old_img
+
+    # 6. Write reconstruction and PLY file
     reconstruction.write(colmap_dir)
 
     ply_path = os.path.join(colmap_dir, "points_with_quality.ply")
-    save_ply_with_quality(ply_path, points_3d_filtered, colors_rgb_filtered, qualities_filtered)
+    save_ply_with_quality(ply_path, points_3d_aligned, colors_rgb_filtered, qualities_filtered)
 
     return colmap_dir
 
@@ -432,14 +457,26 @@ def integrate_camera_into_scene(scene: trimesh.Scene, transform: np.ndarray, fac
     scene.add_geometry(camera_mesh)
 
 
-def apply_scene_alignment(scene: trimesh.Scene, extrinsics: np.ndarray) -> trimesh.Scene:
+def get_scene_alignment_transform(extrinsics: np.ndarray) -> np.ndarray:
+    """Return the 4x4 world-space alignment matrix used when exporting to GLB.
+
+    This transforms raw VGGT-Omega world coordinates into the final scene frame:
+    1. Transform into camera-0's frame: inv(extrinsics[0])
+    2. Convert OpenCV -> OpenGL convention (flip Y and Z): opengl_conversion_matrix
+    3. Rotate 180° around Y to flip Z forward: align_rotation
+    """
     opengl_conversion_matrix = get_opengl_conversion_matrix()
-    
-    # Rotation matrix for alignment (180 degrees around the y-axis)
     align_rotation = np.eye(4)
     align_rotation[:3, :3] = Rotation.from_euler("y", 180, degrees=True).as_matrix()
-    
-    scene.apply_transform(np.linalg.inv(extrinsics[0]) @ opengl_conversion_matrix @ align_rotation)
+
+    # Support both (3, 4) raw extrinsics and (4, 4) augmented extrinsics
+    E0 = np.eye(4, dtype=np.float64)
+    E0[:3, :4] = extrinsics[0][:3, :4]
+    return np.linalg.inv(E0) @ opengl_conversion_matrix @ align_rotation
+
+
+def apply_scene_alignment(scene: trimesh.Scene, extrinsics: np.ndarray) -> trimesh.Scene:
+    scene.apply_transform(get_scene_alignment_transform(extrinsics))
     return scene
 
 

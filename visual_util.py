@@ -36,7 +36,7 @@ def predictions_to_glb(
     if not isinstance(predictions, dict):
         raise ValueError("predictions must be a dictionary")
 
-    vertices, colors = _get_filtered_points(
+    per_frame_points = _get_filtered_points(
         predictions,
         conf_thres=conf_thres,
         mask_black_bg=mask_black_bg,
@@ -48,19 +48,25 @@ def predictions_to_glb(
         depth_edge_rtol=depth_edge_rtol,
     )
 
-    if vertices.size == 0:
-        vertices = np.array([[0.0, 0.0, 0.0]], dtype=np.float32)
-        colors = np.array([[255, 255, 255]], dtype=np.uint8)
+    all_verts_list = [v for v, c in per_frame_points if v.size > 0]
+    if len(all_verts_list) == 0:
         scene_scale = 1.0
     else:
-        lower = np.percentile(vertices, 5, axis=0)
-        upper = np.percentile(vertices, 95, axis=0)
+        all_vertices = np.concatenate(all_verts_list, axis=0)
+        lower = np.percentile(all_vertices, 5, axis=0)
+        upper = np.percentile(all_vertices, 95, axis=0)
         scene_scale = float(np.linalg.norm(upper - lower))
         if scene_scale <= 0:
             scene_scale = 1.0
 
     scene = trimesh.Scene()
-    scene.add_geometry(trimesh.PointCloud(vertices=vertices, colors=colors))
+    num_frames = len(per_frame_points)
+
+    for i, (vertices, colors) in enumerate(per_frame_points):
+        if vertices.size > 0:
+            pc = trimesh.PointCloud(vertices=vertices, colors=colors)
+            layer_name = f"cam_{i+1:02d}_points" if num_frames >= 10 else f"cam_{i+1}_points"
+            scene.add_geometry(pc, node_name=layer_name, geom_name=layer_name)
 
     camera_matrices = predictions["extrinsic"]
     extrinsics = np.zeros((len(camera_matrices), 4, 4), dtype=np.float64)
@@ -69,11 +75,17 @@ def predictions_to_glb(
 
     if show_cam:
         colormap = colormaps.get_cmap("gist_rainbow")
+        camera_meshes = []
         for i, world_to_camera in enumerate(extrinsics):
             camera_to_world = np.linalg.inv(world_to_camera)
             rgba = colormap(i / max(len(extrinsics), 1))
             color = tuple(int(255 * x) for x in rgba[:3])
-            integrate_camera_into_scene(scene, camera_to_world, color, scene_scale)
+            cam_mesh = create_camera_mesh(camera_to_world, color, scene_scale)
+            camera_meshes.append(cam_mesh)
+
+        if camera_meshes:
+            combined_cam_mesh = trimesh.util.concatenate(camera_meshes)
+            scene.add_geometry(combined_cam_mesh, node_name="camera_frustums", geom_name="camera_frustums")
 
     return apply_scene_alignment(scene, extrinsics)
 
@@ -88,7 +100,7 @@ def _get_filtered_points(
     max_points: int = 300000,
     filter_depth_edges: bool = True,
     depth_edge_rtol: float = 0.03,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> list[tuple[np.ndarray, np.ndarray]]:
     conf_thres = max(2.0, float(conf_thres))
 
     points = predictions["world_points_from_depth"]
@@ -101,25 +113,38 @@ def _get_filtered_points(
     if mask_sky and target_dir is not None:
         conf = apply_sky_mask(conf, target_dir)
 
-    vertices = points.reshape(-1, 3)
-    colors = _images_to_rgb(images).reshape(-1, 3)
-    colors = (colors * 255).clip(0, 255).astype(np.uint8)
-    conf = conf.reshape(-1)
+    num_frames = len(points)
+    vertices_all = points.reshape(num_frames, -1, 3)
+    colors_all = _images_to_rgb(images).reshape(num_frames, -1, 3)
+    colors_all = (colors_all * 255).clip(0, 255).astype(np.uint8)
+    conf_all = conf.reshape(num_frames, -1)
 
-    mask = np.isfinite(vertices).all(axis=1) & np.isfinite(conf)
+    flat_vertices = vertices_all.reshape(-1, 3)
+    flat_conf = conf_all.reshape(-1)
+
+    mask = np.isfinite(flat_vertices).all(axis=1) & np.isfinite(flat_conf)
     if conf_thres > 0 and np.any(mask):
-        conf_threshold = np.percentile(conf[mask], conf_thres)
-        mask &= conf >= conf_threshold
-    mask &= conf > 1e-5
+        conf_threshold = np.percentile(flat_conf[mask], conf_thres)
+        mask &= flat_conf >= conf_threshold
+    mask &= flat_conf > 1e-5
 
+    flat_colors = colors_all.reshape(-1, 3)
     if mask_black_bg:
-        mask &= colors.sum(axis=1) >= 16
+        mask &= flat_colors.sum(axis=1) >= 16
     if mask_white_bg:
-        mask &= ~((colors[:, 0] > 240) & (colors[:, 1] > 240) & (colors[:, 2] > 240))
+        mask &= ~((flat_colors[:, 0] > 240) & (flat_colors[:, 1] > 240) & (flat_colors[:, 2] > 240))
 
-    vertices = vertices[mask]
-    colors = colors[mask]
-    return _limit_points(vertices, colors, max_points)
+    mask_per_frame = mask.reshape(num_frames, -1)
+    max_points_per_cam = max(1, max_points // num_frames) if max_points > 0 else 0
+
+    per_frame_points = []
+    for i in range(num_frames):
+        v_i = vertices_all[i][mask_per_frame[i]]
+        c_i = colors_all[i][mask_per_frame[i]]
+        v_i, c_i = _limit_points(v_i, c_i, max_points_per_cam)
+        per_frame_points.append((v_i, c_i))
+
+    return per_frame_points
 
 
 def save_ply_with_quality(ply_path: str, vertices: np.ndarray, colors: np.ndarray, qualities: np.ndarray):
@@ -326,7 +351,7 @@ def depth_edge(depth: np.ndarray, rtol: float = 0.03, kernel_size: int = 3) -> n
     return (relative_jump > rtol).reshape(original_shape)
 
 
-def integrate_camera_into_scene(scene: trimesh.Scene, transform: np.ndarray, face_colors: tuple, scene_scale: float):
+def create_camera_mesh(transform: np.ndarray, face_colors: tuple, scene_scale: float) -> trimesh.Trimesh:
     cam_width = scene_scale * 0.05
     cam_height = scene_scale * 0.1
 
@@ -351,6 +376,11 @@ def integrate_camera_into_scene(scene: trimesh.Scene, transform: np.ndarray, fac
 
     camera_mesh = trimesh.Trimesh(vertices=vertices, faces=compute_camera_faces(camera_cone_shape))
     camera_mesh.visual.face_colors[:, :3] = face_colors
+    return camera_mesh
+
+
+def integrate_camera_into_scene(scene: trimesh.Scene, transform: np.ndarray, face_colors: tuple, scene_scale: float):
+    camera_mesh = create_camera_mesh(transform, face_colors, scene_scale)
     scene.add_geometry(camera_mesh)
 
 

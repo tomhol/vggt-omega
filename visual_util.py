@@ -20,6 +20,35 @@ from PIL import Image
 from scipy.spatial.transform import Rotation
 
 
+def _patch_trimesh_gltf_point_normals():
+    """Ensure trimesh GLTF exporter includes NORMAL attribute for PointCloud objects if present."""
+    import trimesh.exchange.gltf
+    if getattr(trimesh.exchange.gltf, "_normals_patched", False):
+        return
+
+    original_append_point = trimesh.exchange.gltf._append_point
+
+    def custom_append_point(points, name, tree, buffer_items):
+        original_append_point(points, name, tree, buffer_items)
+        normals = getattr(points, "normals", None)
+        if normals is None and hasattr(points, "_data") and "normals" in points._data:
+            normals = points._data["normals"]
+        if normals is not None and len(normals) == len(points.vertices):
+            acc_normal = trimesh.exchange.gltf._data_append(
+                acc=tree["accessors"],
+                buff=buffer_items,
+                blob={"componentType": 5126, "type": "VEC3", "byteOffset": 0},
+                data=np.ascontiguousarray(normals, dtype=np.float32),
+            )
+            tree["meshes"][-1]["primitives"][0]["attributes"]["NORMAL"] = acc_normal
+
+    trimesh.exchange.gltf._append_point = custom_append_point
+    trimesh.exchange.gltf._normals_patched = True
+
+
+_patch_trimesh_gltf_point_normals()
+
+
 def predictions_to_glb(
     predictions: dict,
     conf_thres: float = 20.0,
@@ -48,7 +77,7 @@ def predictions_to_glb(
         depth_edge_rtol=depth_edge_rtol,
     )
 
-    all_verts_list = [v for v, c in per_frame_points if v.size > 0]
+    all_verts_list = [v for v, c, n in per_frame_points if v.size > 0]
     if len(all_verts_list) == 0:
         scene_scale = 1.0
     else:
@@ -62,9 +91,11 @@ def predictions_to_glb(
     scene = trimesh.Scene()
     num_frames = len(per_frame_points)
 
-    for i, (vertices, colors) in enumerate(per_frame_points):
+    for i, (vertices, colors, normals) in enumerate(per_frame_points):
         if vertices.size > 0:
             pc = trimesh.PointCloud(vertices=vertices, colors=colors)
+            if normals is not None and len(normals) == len(vertices):
+                pc._data["normals"] = normals
             layer_name = f"cam_{i+1:02d}_points" if num_frames >= 10 else f"cam_{i+1}_points"
             scene.add_geometry(pc, node_name=layer_name, geom_name=layer_name)
 
@@ -100,7 +131,7 @@ def _get_filtered_points(
     max_points: int = 300000,
     filter_depth_edges: bool = True,
     depth_edge_rtol: float = 0.03,
-) -> list[tuple[np.ndarray, np.ndarray]]:
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
     conf_thres = max(2.0, float(conf_thres))
 
     points = predictions["world_points_from_depth"]
@@ -112,6 +143,11 @@ def _get_filtered_points(
 
     if mask_sky and target_dir is not None:
         conf = apply_sky_mask(conf, target_dir)
+
+    camera_matrices = predictions["extrinsic"]
+    extrinsics = np.zeros((len(camera_matrices), 4, 4), dtype=np.float64)
+    extrinsics[:, :3, :4] = camera_matrices
+    extrinsics[:, 3, 3] = 1.0
 
     num_frames = len(points)
     vertices_all = points.reshape(num_frames, -1, 3)
@@ -141,8 +177,17 @@ def _get_filtered_points(
     for i in range(num_frames):
         v_i = vertices_all[i][mask_per_frame[i]]
         c_i = colors_all[i][mask_per_frame[i]]
-        v_i, c_i = _limit_points(v_i, c_i, max_points_per_cam)
-        per_frame_points.append((v_i, c_i))
+        if len(v_i) > 0:
+            cam_to_world = np.linalg.inv(extrinsics[i])
+            cam_eye = cam_to_world[:3, 3]
+            dir_vec = cam_eye[None, :] - v_i
+            norms = np.linalg.norm(dir_vec, axis=-1, keepdims=True)
+            n_i = (dir_vec / np.maximum(norms, 1e-8)).astype(np.float32)
+        else:
+            n_i = np.empty((0, 3), dtype=np.float32)
+
+        v_i, c_i, n_i = _limit_points(v_i, c_i, max_points_per_cam, n_i)
+        per_frame_points.append((v_i, c_i, n_i))
 
     return per_frame_points
 
@@ -324,11 +369,14 @@ def _images_to_rgb(images: np.ndarray) -> np.ndarray:
     return images
 
 
-def _limit_points(vertices: np.ndarray, colors: np.ndarray, max_points: int) -> tuple[np.ndarray, np.ndarray]:
+def _limit_points(
+    vertices: np.ndarray, colors: np.ndarray, max_points: int, normals: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     if max_points <= 0 or len(vertices) <= max_points:
-        return vertices, colors
+        return vertices, colors, normals
     indices = np.linspace(0, len(vertices) - 1, max_points).astype(np.int64)
-    return vertices[indices], colors[indices]
+    norm_res = normals[indices] if normals is not None else None
+    return vertices[indices], colors[indices], norm_res
 
 
 def depth_edge(depth: np.ndarray, rtol: float = 0.03, kernel_size: int = 3) -> np.ndarray:

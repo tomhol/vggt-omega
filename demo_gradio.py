@@ -194,6 +194,8 @@ def gradio_demo(
     show_cam=True,
     mask_sky=False,
     max_points_k=1000,
+    split_layers=False,
+    export_frustums=False,
 ):
     print("\n--- Starting Reconstruction (A-to-Z) ---")
     t_start_reconstruction = time.time()
@@ -227,6 +229,8 @@ def gradio_demo(
         show_cam,
         mask_sky,
         max_points_k,
+        split_layers,
+        export_frustums,
     )
     print("[Stage: GLB Export] Creating GLB model from predictions...")
     t_start_glb_export = time.time()
@@ -239,6 +243,8 @@ def gradio_demo(
         mask_sky=mask_sky,
         target_dir=target_dir,
         max_points=int(max_points_k * 1000),
+        split_layers=split_layers,
+        export_frustums=export_frustums,
     )
     scene.export(file_obj=glbfile)
     t_end_glb_export = time.time()
@@ -266,11 +272,13 @@ def glb_path(
     show_cam,
     mask_sky,
     max_points_k,
+    split_layers=False,
+    export_frustums=False,
 ):
     return os.path.join(
         target_dir,
         f"scene_conf{conf_thres}_black{mask_black_bg}_white{mask_white_bg}_"
-        f"cam{show_cam}_sky{mask_sky}_max{int(max_points_k)}k.glb",
+        f"cam{show_cam}_sky{mask_sky}_max{int(max_points_k)}k_split{split_layers}_frust{export_frustums}.glb",
     )
 
 
@@ -282,6 +290,8 @@ def update_visualization(
     show_cam,
     mask_sky,
     max_points_k,
+    split_layers=False,
+    export_frustums=False,
 ):
     print("\n--- Starting Re-process (Visualization Update) ---")
     t_start_reprocess = time.time()
@@ -303,6 +313,8 @@ def update_visualization(
         show_cam,
         mask_sky,
         max_points_k,
+        split_layers,
+        export_frustums,
     )
 
     print("[Stage: Re-process Loading] Loading predictions from NPZ...")
@@ -324,6 +336,8 @@ def update_visualization(
             mask_sky=mask_sky,
             target_dir=target_dir,
             max_points=int(max_points_k * 1000),
+            split_layers=split_layers,
+            export_frustums=export_frustums,
         )
         scene.export(file_obj=glbfile)
         t_end_glb_export = time.time()
@@ -422,6 +436,8 @@ def build_ui(model: VGGTOmega, image_resolution: int):
         show_cam,
         mask_sky,
         max_points_k,
+        split_layers,
+        export_frustums,
     ):
         return gradio_demo(
             target_dir,
@@ -433,6 +449,8 @@ def build_ui(model: VGGTOmega, image_resolution: int):
             show_cam,
             mask_sky,
             max_points_k,
+            split_layers,
+            export_frustums,
         )
 
     theme = gr.themes.Ocean()
@@ -558,6 +576,8 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                         mask_sky = gr.Checkbox(label="Filter Sky", value=False)
                         mask_black_bg = gr.Checkbox(label="Filter Black Background", value=False)
                         mask_white_bg = gr.Checkbox(label="Filter White Background", value=False)
+                        split_layers = gr.Checkbox(label="Split points to layers by cameras", value=False)
+                        export_frustums = gr.Checkbox(label="Export camera frustums", value=False)
 
         # ---------------------- Examples section ----------------------
         examples = [
@@ -587,6 +607,8 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                 show_cam,
                 mask_sky,
                 max_points_k,
+                False,  # split_layers defaults to False for examples
+                False,  # export_frustums defaults to False for examples
             )
             return glbfile, log_msg, target_dir, image_paths
 
@@ -646,6 +668,8 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                 show_cam,
                 mask_sky,
                 max_points_k,
+                split_layers,
+                export_frustums,
             ],
             outputs=[reconstruction_output, log_output],
         )
@@ -660,6 +684,8 @@ def build_ui(model: VGGTOmega, image_resolution: int):
                 show_cam,
                 mask_sky,
                 max_points_k,
+                split_layers,
+                export_frustums,
             ],
             outputs=[reconstruction_output, log_output],
         )

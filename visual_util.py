@@ -61,7 +61,6 @@ def predictions_to_glb(
     filter_depth_edges: bool = True,
     depth_edge_rtol: float = 0.03,
     split_layers: bool = False,
-    export_frustums: bool = False,
 ) -> trimesh.Scene:
     """Convert VGGT-Omega camera/depth predictions to a GLB scene."""
     if not isinstance(predictions, dict):
@@ -120,7 +119,7 @@ def predictions_to_glb(
     extrinsics[:, :3, :4] = camera_matrices
     extrinsics[:, 3, 3] = 1.0
 
-    if show_cam and export_frustums:
+    if show_cam:
         colormap = colormaps.get_cmap("gist_rainbow")
         camera_meshes = []
         for i, world_to_camera in enumerate(extrinsics):
@@ -402,8 +401,8 @@ def save_colmap(
     # 6. Write reconstruction and PLY file
     reconstruction.write(colmap_dir)
 
-    ply_path = os.path.join(colmap_dir, "points_with_quality.ply")
-    save_ply_with_quality(ply_path, points_3d_aligned, colors_rgb_filtered, qualities_filtered)
+    # ply_path = os.path.join(colmap_dir, "points_with_quality.ply")
+    # save_ply_with_quality(ply_path, points_3d_aligned, colors_rgb_filtered, qualities_filtered)
 
     return colmap_dir
 

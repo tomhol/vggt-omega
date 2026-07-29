@@ -193,15 +193,12 @@ def _get_filtered_points(
         v_i = vertices_all[i][mask_per_frame[i]]
         c_i = colors_all[i][mask_per_frame[i]]
         if len(v_i) > 0:
-            # Use the negated camera forward axis so all normals for this camera
-            # are parallel and face toward the camera (not toward a single point).
             cam_to_world = np.linalg.inv(extrinsics[i])
-            # Camera forward axis in world space is the third column of R (cam_to_world[:3, 2]).
-            # Normals should face the camera, i.e. opposite to the forward direction.
-            cam_forward = cam_to_world[:3, 2]  # world-space forward of camera
-            normal_dir = -cam_forward  # normals point back toward camera
-            normal_dir = normal_dir / np.maximum(np.linalg.norm(normal_dir), 1e-8)
-            n_i = np.tile(normal_dir.astype(np.float32), (len(v_i), 1))
+            # Orient all normals towards the camera eye.
+            cam_eye = cam_to_world[:3, 3]
+            dir_vec = cam_eye[None, :] - v_i
+            norms = np.linalg.norm(dir_vec, axis=-1, keepdims=True)
+            n_i = (dir_vec / np.maximum(norms, 1e-8)).astype(np.float32)
         else:
             n_i = np.empty((0, 3), dtype=np.float32)
 

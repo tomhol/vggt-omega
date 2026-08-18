@@ -1,7 +1,7 @@
 [project]
 name = "vggt-omega"
-version = "0.0.1"
-description = "VGGT-Omega feed-forward camera and depth reconstruction."
+version = "0.0.2"
+description = "VGGT-Omega feed-forward camera and depth reconstruction (fork with CPU support, COLMAP export, and GLB improvements)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {file = "LICENSE"}

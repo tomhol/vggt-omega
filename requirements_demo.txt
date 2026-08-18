@@ -6,3 +6,5 @@ matplotlib
 scipy
 requests
 onnxruntime
+viser>=0.2.23
+pycolmap>=3.10.0

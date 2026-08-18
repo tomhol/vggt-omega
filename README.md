@@ -23,6 +23,33 @@
 **<sup>1</sup>[Visual Geometry Group, University of Oxford](https://www.robots.ox.ac.uk/~vgg/)**; **<sup>2</sup>[Meta AI](https://ai.facebook.com/research/)**
 </div>
 
+---
+
+> **This is a fork of [facebookresearch/vggt-omega](https://github.com/facebookresearch/vggt-omega)** with the following extensions on top of the original release:
+
+## Fork Extensions
+
+### CPU Compatibility
+The model and inference pipeline now run on CPU in addition to CUDA GPUs. The `VGGTOmega` constructor accepts a `device` argument (`"cuda"` or `"cpu"`), and all device-specific branches (autocast, cache clearing) are guarded accordingly. This makes it possible to run the demo on machines without a GPU.
+
+### COLMAP Export
+A new `save_colmap()` utility (in [`visual_util.py`](./visual_util.py)) exports reconstruction results directly to a COLMAP-compatible project folder using [`pycolmap`](https://github.com/colmap/pycolmap). The export includes:
+- Camera intrinsics and extrinsics registered as a COLMAP reconstruction
+- Filtered 3-D point cloud (same confidence thresholding, sky masking, and background masking as the GLB export)
+- Images copied into the standard `images/` subfolder
+- The full reconstruction zipped for easy download from the Gradio demo
+
+### GLB / GLTF Improvements
+- **Per-camera layers** (`split_layers` option): each camera's point cloud is exported as a separately named mesh node in the GLB, making it easy to inspect or hide individual views in any GLTF viewer.
+- **Normals in GLTF PointCloud**: a monkey-patch to `trimesh`'s GLTF exporter ensures that per-point normals are written to the `NORMAL` attribute when present. Camera-facing normals are computed and attached to every point cloud.
+- **Combined camera frustums**: individual frustum meshes are concatenated into a single `camera_frustums` node instead of one node per camera, reducing scene complexity.
+- **Coordinate alignment**: PLY, COLMAP, and GLB outputs share the same Y/Z-flipped coordinate frame for consistency across exporters.
+
+### Timing Instrumentation
+End-to-end wall-clock timings are printed to stdout for each pipeline stage: preprocessing, inference, postprocessing, GLB export, COLMAP export, and NPZ saving.
+
+---
+
 ## Pretrained models
 
 Before using the models, please request access to the checkpoints [here](https://huggingface.co/facebook/VGGT-Omega). Once your request is approved, you can download the checkpoints. Please note that access requests are reviewed by an automated process based on the information provided in the request.
